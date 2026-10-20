@@ -1,5 +1,9 @@
 # pdx-audit
 
+> Part of **[pdx-toolkit](https://github.com/mikejaklitsch/pdx-toolkit)**, developer tooling and AI-agent integration for *Europa Universalis V* modding.
+>
+> **In plain English:** when the game patches, finds which parts of each mod the patch broke, ranks them, proposes renamed replacements, and runs a three-way merge that keeps the author's deliberate edits.
+
 Your mod overrides vanilla files. The game gets a patch, vanilla changes, and your copies do not change. pdx-audit finds these differences. It puts them in order by severity, and it keeps a record of your decisions. It never writes in your mod.
 
 ## Install
