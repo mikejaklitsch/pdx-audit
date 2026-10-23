@@ -27,6 +27,16 @@ CACHE_FILE_RE = r"(?:blocks|gui|guinames|guitpl|locbind|vocab|dupes|devs|tree)-v
 SNAPSHOT_INDEX_NAME = "pdx-audit-snapshot.index"
 SNAPSHOT_INDEX_RE = r"pdx-audit-snapshot\.index"
 
+# --commit keeps the size, mtime and blob id of each file it hashed in this file inside
+# the tracker repo. The next --commit hashes only the files whose size or mtime changed.
+COMMIT_STAT_NAME = "pdx-audit-commit-stat.json"
+COMMIT_STAT_VERSION = 1
+# A file with an mtime this close to the time of the stat pass can change again in the
+# same mtime tick, so --commit hashes it again next time.
+RACY_WINDOW_NS = 2_000_000_000
+# Game installs on a network or WSL mount are latency-bound, so stat and hash in parallel.
+IO_WORKERS = 16
+
 def find_mod_root(override: str | None = None) -> Path:
     return find_mod_root_or_exit(override=override)
 
@@ -378,10 +388,34 @@ def resolve_tracker_path(mod_root_arg, vanilla_repo_arg) -> Path:
 class SnapshotError(Exception):
     """git did not store every file of a commit."""
 
-def snapshot_tree(repo, root, files, index_name=SNAPSHOT_INDEX_NAME, index_re=SNAPSHOT_INDEX_RE):
-    """The tree id of `files` (paths under `root`) stored in `repo`. Files are hashed
-    straight from their folder into git with their bytes exact; git never writes to
-    that folder. The index is the only temporary item, and it is removed after."""
+def hash_files(repo, files, workers=IO_WORKERS):
+    """The blob id of each of `files`, in order, written into `repo` with the bytes
+    exact. Several git processes share the work."""
+    files = list(files)
+    if not files:
+        return []
+    env = dict(os.environ, GIT_DIR=str(repo))
+    n = max(1, min(workers, len(files) // 64 or 1))
+    size = -(-len(files) // n)
+    chunks = [files[i:i + size] for i in range(0, len(files), size)]
+
+    def run(chunk):
+        out = subprocess.run(["git", "hash-object", "-w", "--no-filters", "--stdin-paths"],
+                             env=env, check=True, capture_output=True, text=True,
+                             input="".join(f"{f}\n" for f in chunk)).stdout.split()
+        if len(out) != len(chunk):
+            raise SnapshotError(f"git hashed {len(out)} of {len(chunk)} files")
+        return out
+
+    with ThreadPoolExecutor(len(chunks)) as pool:
+        return [h for part in pool.map(run, chunks) for h in part]
+
+def snapshot_tree(repo, root, files, hashes=None,
+                  index_name=SNAPSHOT_INDEX_NAME, index_re=SNAPSHOT_INDEX_RE):
+    """The tree id of `files` (paths under `root`) stored in `repo`. `hashes` gives the
+    blob id of each file when the caller knows them; otherwise each file is hashed
+    straight from its folder into git with its bytes exact. git never writes to that
+    folder. The index is the only temporary item, and it is removed after."""
     repo, root = Path(repo), Path(root)
     index = repo / index_name
     env = dict(os.environ, GIT_DIR=str(repo), GIT_INDEX_FILE=str(index))
@@ -394,8 +428,8 @@ def snapshot_tree(repo, root, files, index_name=SNAPSHOT_INDEX_NAME, index_re=SN
         remove_file(index, repo, index_re)   # left behind by a crashed run
     try:
         if files:
-            hashes = g("hash-object", "-w", "--no-filters", "--stdin-paths",
-                       stdin="".join(f"{f}\n" for f in files)).stdout.split()
+            if hashes is None:
+                hashes = hash_files(repo, files)
             if len(hashes) != len(files):
                 raise SnapshotError(f"git hashed {len(hashes)} of {len(files)} files")
             entries = "".join(f"100644 {h}\t{Path(f).relative_to(root).as_posix()}\0"
@@ -425,6 +459,112 @@ def _version_key(tag: str):
 # before a format was added holds none of it; the same-path file audit reads a
 # format only from the commits that hold it.
 TRACKED_EXTS = (".txt", ".yml", ".gui", ".csv", ".map", ".shader", ".fxh", ".asset")
+
+
+def tracked_files(root: Path, workers=IO_WORKERS) -> list[Path]:
+    """Every TRACKED_EXTS file under `root`, sorted, from one pass over the folder.
+    Each level of folders is read in parallel. Like rglob, it does not follow
+    symlinked folders."""
+    def scan(d):
+        dirs, files = [], []
+        with os.scandir(d) as it:
+            for e in it:
+                if e.is_dir(follow_symlinks=False):
+                    dirs.append(e.path)
+                elif e.name.endswith(TRACKED_EXTS) and e.is_file():
+                    files.append(Path(e.path))
+        return dirs, files
+
+    out, level = [], [str(root)]
+    with ThreadPoolExecutor(workers) as pool:
+        while level:
+            nxt = []
+            for dirs, files in pool.map(scan, level):
+                nxt += dirs
+                out += files
+            level = nxt
+    return sorted(out)
+
+def pack_loose_objects(repo: Path) -> None:
+    """Move the loose objects of `repo` into a pack. git checks each loose object as a
+    separate file, which is slow on a WSL or network mount; a pack is one file."""
+    r = subprocess.run(["git", "--git-dir", str(repo), "repack", "-d", "-q"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        print(f"Warning: git repack failed; the next --commit is slower: "
+              f"{r.stderr.strip()}", file=sys.stderr)
+
+def _load_commit_stat(repo: Path, root: Path, head_tree: str) -> dict:
+    """{relative path: [size, mtime_ns, blob id]} from the last --commit, or {} when the
+    file is missing, unreadable, for another game folder or for another tree."""
+    import json
+    try:
+        data = json.loads((repo / COMMIT_STAT_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if (not isinstance(data, dict) or data.get("version") != COMMIT_STAT_VERSION
+            or data.get("game_root") != str(root) or data.get("tree") != head_tree
+            or not isinstance(data.get("files"), dict)
+            or not isinstance(data.get("stat_ns"), int)):
+        return {}
+    cutoff = data["stat_ns"] - RACY_WINDOW_NS
+    return {rel: v for rel, v in data["files"].items()
+            if isinstance(v, list) and len(v) == 3 and v[1] < cutoff}
+
+def _save_commit_stat(repo: Path, root: Path, tree: str, stat_ns: int, files: dict) -> None:
+    """Write the stat file atomically. A failure costs only a full hash next time."""
+    import json
+    path = repo / COMMIT_STAT_NAME
+    tmp = repo / (COMMIT_STAT_NAME + ".tmp")
+    try:
+        tmp.write_text(json.dumps({"version": COMMIT_STAT_VERSION, "game_root": str(root),
+                                   "tree": tree, "stat_ns": stat_ns, "files": files}),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"Warning: could not write {path}: {e}", file=sys.stderr)
+
+def _stat_all(files, workers=IO_WORKERS):
+    def one(f):
+        st = os.stat(f)
+        return st.st_size, st.st_mtime_ns
+    with ThreadPoolExecutor(workers) as pool:
+        return list(pool.map(one, files))
+
+def _head_blobs(repo: Path, head: str) -> dict:
+    """{path: blob id} of every file in `head`."""
+    out = subprocess.run(["git", "--git-dir", str(repo), "ls-tree", "-r", "-z", head],
+                         check=True, capture_output=True, text=True).stdout
+    blobs = {}
+    for rec in out.split("\0"):
+        if "\t" in rec:
+            meta, path = rec.split("\t", 1)
+            blobs[path] = meta.split()[2]
+    return blobs
+
+def commit_hashes(repo: Path, root: Path, files: list[Path], head: str | None):
+    """(blob ids of `files` in order, stat entries to save, stat pass start time, how
+    many files git hashed). A file keeps the blob id of the newest commit only when its
+    size and mtime match the last --commit and that blob is still in the newest commit;
+    every other file is hashed."""
+    import time
+    head_tree = git(repo, "rev-parse", "HEAD^{tree}").strip() if head else ""
+    cached = _load_commit_stat(repo, root, head_tree) if head else {}
+    blobs = _head_blobs(repo, head) if cached else {}
+    stat_ns = time.time_ns()
+    stats = _stat_all(files)
+    rels = [f.relative_to(root).as_posix() for f in files]
+    hashes, dirty = [None] * len(files), []
+    for i, (rel, (size, mtime)) in enumerate(zip(rels, stats)):
+        c = cached.get(rel)
+        if c and c[0] == size and c[1] == mtime and blobs.get(rel) == c[2]:
+            hashes[i] = c[2]
+        else:
+            dirty.append(i)
+    for i, h in zip(dirty, hash_files(repo, [files[i] for i in dirty])):
+        hashes[i] = h
+    entries = {rel: [size, mtime, h] for rel, (size, mtime), h in zip(rels, stats, hashes)}
+    return hashes, entries, stat_ns, len(dirty)
 
 
 def do_commit(repo: Path, tag: str, patch: str,
@@ -480,17 +620,19 @@ def do_commit(repo: Path, tag: str, patch: str,
             sys.exit(1)
 
     print(f"Committing {root} as {tag}...")
-    files = sorted({f for ext in TRACKED_EXTS
-                    for f in root.rglob(f"*{ext}") if f.is_file()})
+    files = tracked_files(root)
     n_files = len(files)
     try:
-        tree = snapshot_tree(repo, root, files)
+        hashes, stat_entries, stat_ns, n_hashed = commit_hashes(repo, root, files, head)
+        tree = snapshot_tree(repo, root, files, hashes)
     except SnapshotError:
         print("Error: git did not hash every game file; nothing committed.",
               file=sys.stderr)
         sys.exit(1)
+    print(f"Hashed {n_hashed} new or changed files; reused {n_files - n_hashed}.")
 
     if head and git(repo, "rev-parse", "HEAD^{tree}").strip() == tree:
+        _save_commit_stat(repo, root, tree, stat_ns, stat_entries)
         print("No changes from the previous commit; nothing committed.")
         return
     msg = f"{tag} {patch}".strip()
@@ -498,6 +640,8 @@ def do_commit(repo: Path, tag: str, patch: str,
     subprocess.run(["git", "--git-dir", str(repo), "update-ref", "refs/heads/master", commit],
                    check=True, capture_output=True)
     subprocess.run(["git", "--git-dir", str(repo), "tag", tag], check=True, capture_output=True)
+    _save_commit_stat(repo, root, tree, stat_ns, stat_entries)
+    pack_loose_objects(repo)
 
     print(f"Done: {msg} ({n_files} files).")
     tags = subprocess.run(["git", "--git-dir", str(repo), "tag", "-l",

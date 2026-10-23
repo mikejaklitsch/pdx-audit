@@ -81,6 +81,8 @@ pdx-audit --commit 1.3.12     # record the installed game as a version
 pdx-audit --clear-cache       # delete what pdx-audit saved from each version of the tracker
 ```
 
+`--commit` reads only the files on disk, so record each version before the game updates past it. It hashes only the files whose size or mtime changed since the last `--commit`. It keeps that stat data in `pdx-audit-commit-stat.json` inside the tracker repo. When that file is missing, damaged, or written for another game folder or another tree, `--commit` hashes every file. After each commit it runs `git repack -d`, because loose objects make git slow on a WSL or network mount.
+
 Each finding starts with an id, which `--dismiss` takes:
 
 ```
