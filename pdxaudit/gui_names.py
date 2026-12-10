@@ -33,8 +33,8 @@ from .gui import commits_up_to, mod_gui_files
 from .report import Finding
 from .tracker import cache_path, cache_key, tag_of
 
-NAMES_CACHE_VERSION = 3
-LOC_CACHE_VERSION = 1
+NAMES_CACHE_VERSION = 4
+LOC_CACHE_VERSION = 2
 
 _IDENT = re.compile(r"[A-Za-z_]\w*")
 # `[complacency|e]` links a game concept: the name is a concept key, not a binding.

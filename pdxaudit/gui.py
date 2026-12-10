@@ -176,7 +176,7 @@ def build_gui_vanilla(vanilla_repo, commit, modules, label=""):
         print(f" {len(def_idx)} defs in {len(file_idx)} files.", file=sys.stderr)
     return def_idx, file_idx, bad
 
-GUI_CACHE_VERSION = 2
+GUI_CACHE_VERSION = 3
 
 def _gui_cache_path(vanilla_repo, commit, modules):
     """Cache file for a commit's parsed GUI index, keyed by the commit's

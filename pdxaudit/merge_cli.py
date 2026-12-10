@@ -351,7 +351,7 @@ def _walk(nodes):
             yield from _walk(n.children)
 
 
-TEMPLATES_CACHE_VERSION = 1
+TEMPLATES_CACHE_VERSION = 2
 
 
 def gui_templates(mod_root, base, new_hash):

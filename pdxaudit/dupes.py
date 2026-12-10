@@ -38,7 +38,7 @@ from .loc import is_replace_loc, loc_entries, mod_loc_files
 from .report import Finding
 from .tracker import MODULE_ROOTS, _git_archive, cache_path, cache_key
 
-DUPES_CACHE_VERSION = 2
+DUPES_CACHE_VERSION = 4
 _HEAD = re.compile(r"^\s*(?:([A-Z][A-Z_]*):)?([A-Za-z0-9_.\-:]+)\s*\??=")
 ON_ACTION = "common/on_action"
 EVENTS = "events"
@@ -128,8 +128,10 @@ def vanilla_definitions(vanilla_repo, commit):
                 entries, _keys = scan_script(f.read().decode("utf-8-sig", errors="replace"))
                 entries = definitions_of(t, entries)
                 files[member.name] = sorted({n for _p, n, _l in entries})
-                for _p, n, _l in entries:
-                    if member.name not in names[t][n]:
+                for p, n, _l in entries:
+                    # A DLC file's INJECT: edits the base game's definition; it is
+                    # not a second definition that tells the engine merges the type.
+                    if not p and member.name not in names[t][n]:
                         names[t][n].append(member.name)
     except tarfile.TarError:
         pass

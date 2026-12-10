@@ -1,7 +1,9 @@
 """Vanilla-tracker access: git, commits, archives, path resolution."""
 
+import io
 import subprocess
 import re
+import tarfile
 import sys
 import difflib
 import hashlib
@@ -165,10 +167,89 @@ def cache_key(vanilla_repo, commit):
                         lambda: git(vanilla_repo, "rev-parse", f"{commit}:{prefix}").strip())
     return f"{full}-{tree[:12]}" if tree else full
 
+# The game loads each folder in dlc/ (dlc/D009_across_the_pillars/in_game/...) as
+# part of vanilla. The audits read a DLC file at the module path the game loads it
+# at, so a mod that overrides a DLC definition finds it in vanilla.
+DLC_DIR = "dlc"
+
+
+def game_path(path):
+    """The module path the game loads the tracker file `path` at. A DLC file
+    outside the module folders of its DLC (its checksum manifest) gives None."""
+    if not path.startswith(DLC_DIR + "/"):
+        return path
+    parts = path.split("/", 2)
+    if len(parts) == 3 and parts[2].split("/", 1)[0] in MODULE_ROOTS and "/" in parts[2]:
+        return parts[2]
+    return None
+
+
 def tree_files(vanilla_repo, commit):
+    """[(path, blob id)] for the files the game loads at `commit`, with each DLC file
+    at its module path. The base game's files come first, in tree order, and the
+    DLC files follow them, so that a reader that keeps the first copy of a key
+    keeps the base game's."""
+    def view():
+        base, dlc = [], []
+        for path, blob in raw_tree_files(vanilla_repo, commit):
+            if not path.startswith(DLC_DIR + "/"):
+                base.append((path, blob))
+            elif (mapped := game_path(path)) is not None:
+                dlc.append((mapped, blob))
+        return base + dlc
+    return session.memo(("game-tree", str(vanilla_repo), commit), view)
+
+
+def _dlc_pathspecs(vanilla_repo, commit, paths):
+    """The DLC copies of the literal `paths` that exist at `commit`. git archive
+    fails on a path that matches nothing, so only folders and files that exist are
+    given. A wildcard such as "*.txt" already matches the DLC files."""
+    def dirs():
+        out = set()
+        for path, _blob in raw_tree_files(vanilla_repo, commit):
+            if path.startswith(DLC_DIR + "/"):
+                parts = path.split("/")
+                out.update("/".join(parts[:i]) for i in range(3, len(parts) + 1))
+        return out
+    have = session.memo(("dlc-dirs", str(vanilla_repo), commit), dirs)
+    if not have:
+        return []
+    dlcs = sorted({p.split("/")[1] for p in have})
+    return [f"{DLC_DIR}/{d}/{p}" for p in paths if not any(c in p for c in "*?[")
+            for d in dlcs if f"{DLC_DIR}/{d}/{p}" in have]
+
+
+def _game_view_tar(raw):
+    """`raw` with each DLC member renamed to its module path and placed after the
+    base game's members. A DLC member outside the module folders is left out."""
+    if not raw:
+        return raw
+    try:
+        src = tarfile.open(fileobj=io.BytesIO(raw), ignore_zeros=True)
+        members = src.getmembers()
+    except tarfile.TarError:
+        return raw
+    if not any(m.name.startswith(DLC_DIR + "/") for m in members):
+        return raw
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as dst:
+        for m in members:
+            if not m.name.startswith(DLC_DIR + "/"):
+                dst.addfile(m, src.extractfile(m) if m.isfile() else None)
+        for m in members:
+            if m.name.startswith(DLC_DIR + "/") and m.isfile():
+                name = game_path(m.name)
+                if name is not None:
+                    src_file = src.extractfile(m)
+                    m.name = name
+                    dst.addfile(m, src_file)
+    return out.getvalue()
+
+
+def raw_tree_files(vanilla_repo, commit):
     """[(path, blob id)] for the regular files at `commit`, in tree order, which
-    is the order `git archive` writes them in. The cache folder keeps the listing,
-    because a commit never changes."""
+    is the order `git archive` writes them in. DLC files keep their dlc/ paths.
+    The cache folder keeps the listing, because a commit never changes."""
     def cached():
         import json
         key = cache_key(vanilla_repo, commit)
@@ -371,9 +452,12 @@ def warn_if_tracker_stale(vanilla_repo, newest_hash, sample_size=40):
     return msg
 
 def _git_archive(vanilla_repo, commit, paths=None, timeout=60):
-    """The tar of `paths` in the game folder of `commit`. Member names start at the
-    module folders, as in a tracker that --commit made."""
-    return git_archive(vanilla_repo, treeish(vanilla_repo, commit), paths, timeout)
+    """The tar of `paths` in the game folder of `commit`, DLC copies included.
+    Member names start at the module folders, as in a tracker that --commit made,
+    and each DLC file is at its module path (see game_path)."""
+    if paths:
+        paths = list(paths) + _dlc_pathspecs(vanilla_repo, commit, paths)
+    return _game_view_tar(git_archive(vanilla_repo, treeish(vanilla_repo, commit), paths, timeout))
 
 def resolve_tracker_path(mod_root_arg, vanilla_repo_arg) -> Path:
     """Where the tracker repo lives (or should live)."""

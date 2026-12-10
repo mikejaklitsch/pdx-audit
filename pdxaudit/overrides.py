@@ -121,7 +121,7 @@ def build_index(vanilla_repo, commit, categories, progress_label=""):
         print(f" {len(idx)} blocks indexed.", file=sys.stderr)
     return idx
 
-BLOCK_CACHE_VERSION = 1
+BLOCK_CACHE_VERSION = 2
 
 def _block_cache_path(vanilla_repo, commit, categories):
     """Cache file for a commit's block index, keyed by the commit's cache_key
@@ -320,7 +320,7 @@ def mod_referenced_values(mod_root):
                 usage[m.group(1)].append(f"{rel.as_posix()}:{ln}")
     return usage
 
-VOCAB_CACHE_VERSION = 1
+VOCAB_CACHE_VERSION = 2
 
 def _vocab_cache_path(vanilla_repo, commit):
     """Cache file for a commit's vocabulary, keyed by the commit's cache_key;
