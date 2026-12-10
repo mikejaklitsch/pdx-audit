@@ -244,8 +244,11 @@ def test_apply_all_writes_only_the_ready_files(window, world):
     assert M_TXT in page.file_names()
 
 
-def test_the_page_keeps_nothing_on_disk(window, world, tmp_path):
+def test_the_page_keeps_nothing_on_disk(window, world, tmp_path, monkeypatch):
     import tempfile
+    # A temp folder of its own: tests that run at the same time write plans to /tmp.
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
     before = set(os.listdir(tempfile.gettempdir()))
     page = window.merge_page
     page.plan_all()

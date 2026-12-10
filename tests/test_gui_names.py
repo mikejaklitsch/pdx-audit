@@ -100,12 +100,17 @@ def test_removed_template_in_another_module_is_found(tmp_path):
 
 
 def test_removed_data_type_is_a_binding_finding(tmp_path):
+    """Vanilla 1.1 writes PortMarker on the line where 1.0 had ImportExportMarker.
+    The finding gives only the patch that dropped the name."""
     findings, out = _run(_tracker(tmp_path), _mod(tmp_path))
     f = [f for f in findings if f.kind == "deps_binding_dropped"]
     assert [(x.name, x.since) for x in f] == [("ImportExportMarker", "1.1")]
-    assert f[0].detail.startswith("unused since 1.1")
+    assert f[0].detail == "unused since 1.1"
+    assert f[0].data is None
     assert f[0].key == {"target": "deps:binding/ImportExportMarker", "use": "binding"}
     assert "used nowhere since 1.1" in out
+    assert "PortMarker" not in out
+    assert "Rename candidate" not in out
 
 
 def test_known_false_positives_are_not_reported(tmp_path):
@@ -159,18 +164,6 @@ def test_file_names_reads_definitions_and_uses_by_structure():
     assert set(found["uses"]) == {("type", "b", 2), ("template", "lt", 8), ("type", "w", 7),
                                   ("type", "c", 10), ("block", "x", 9)}
     assert sorted(found["bindings"]) == [("X", 13), ("Y", 13)]
-
-
-def test_dropped_binding_names_no_replacement(tmp_path):
-    """Vanilla 1.1 writes PortMarker on the line where 1.0 had ImportExportMarker.
-    The finding gives only the patch that dropped the name."""
-    findings, out = _run(_tracker(tmp_path), _mod(tmp_path))
-    f = next(f for f in findings if f.name == "ImportExportMarker")
-    assert f.detail == "unused since 1.1"
-    assert f.data is None
-    assert f.key == {"target": "deps:binding/ImportExportMarker", "use": "binding"}
-    assert "PortMarker" not in out
-    assert "Rename candidate" not in out
 
 
 def test_engine_data_drops_known_names_and_confirms_the_rest(tmp_path):

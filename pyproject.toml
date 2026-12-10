@@ -17,3 +17,21 @@ include = ["pdxaudit*"]
 
 [tool.setuptools.package-data]
 pdxaudit = ["fonts/*", "assets/*", "syntax/*"]
+
+[tool.coverage.run]
+source = ["pdxaudit"]
+branch = true
+# Also measure the app's worker processes (pdxaudit/worker.py) and CLI subprocesses.
+patch = ["subprocess"]
+
+[tool.mutmut]
+source_paths = ["pdxaudit"]
+# The removal guard reads the source text, which mutmut rewrites; it checks no behavior.
+pytest_add_cli_args = ["-p", "no:testmon", "-q",
+                       "--deselect", "tests/test_no_recursive_removal.py::test_codebase_has_no_recursive_or_unguarded_removal"]
+# A test loads contrib/port_intent.py.
+also_copy = ["contrib"]
+
+[tool.pytest.ini_options]
+# mutmut keeps a copy of the tests in mutants/.
+testpaths = ["tests"]
